@@ -1,0 +1,4 @@
+node_modules/
+.claude/
+.audit/
+package-lock.json
