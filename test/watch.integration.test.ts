@@ -6,6 +6,7 @@ import { REVIEW_ID } from "../src/evidence.ts";
 import { cliClient } from "../src/pinrail.ts";
 import { createWatch } from "../src/watch.ts";
 import {
+  type FakeEntry,
   FakePi,
   FakeSession,
   afterPolls,
@@ -13,6 +14,13 @@ import {
   waitFor,
 } from "./support/fakePi.ts";
 import { tempDir } from "./support/tempDir.ts";
+import {
+  type TestAgent,
+  agentEntry,
+  bashCall,
+  bashResult,
+  writeTranscript,
+} from "./support/transcripts.ts";
 import {
   PinrailServer,
   appInstalled,
@@ -89,16 +97,56 @@ function trackedPending(fake: FakePi, id: string): boolean {
   );
 }
 
+async function askTimedOut(
+  sessionId: string,
+  title: string
+): Promise<{ id: string; command: string; output: string }> {
+  const command = `pinrail ask "${title}" --yes-no --timeout 1`;
+  const result = await runShell(command, server.env(sessionId));
+  assert.equal(result.exitCode, 4, result.output);
+  return { id: idIn(result.output), command, output: result.output };
+}
+
 async function askWithoutTool(
   sessionId: string,
   title: string
 ): Promise<string> {
-  const result = await runShell(
-    `pinrail ask "${title}" --yes-no --timeout 1`,
-    server.env(sessionId)
+  return (await askTimedOut(sessionId, title)).id;
+}
+
+function newAgent(description: string): TestAgent {
+  return {
+    id: uniqueId("a"),
+    description,
+    sessionId: uniqueId("child"),
+    sessionDir: join(tempDir("pinrail-watch-agents-"), "agents"),
+  };
+}
+
+function parentWith(...agents: Array<[TestAgent, string]>): FakeSession {
+  const parent = new FakeSession(uniqueId("session"));
+  for (const [agent, status] of agents) {
+    parent.entries.push(agentEntry(agent, status));
+  }
+  return parent;
+}
+
+async function writeTimedOutAsk(
+  agent: TestAgent,
+  ask: { command: string; output: string },
+  extra: unknown[] = []
+): Promise<void> {
+  writeTranscript(agent, [
+    bashCall("call-1", ask.command),
+    bashResult("call-1", toolText(ask.output, 4), true),
+    ...extra,
+  ]);
+}
+
+function watchRecords(fake: FakePi): FakeEntry[] {
+  return fake.session.entries.filter(
+    (entry) => entry.customType === "pinrail-watch"
   );
-  assert.equal(result.exitCode, 4, result.output);
-  return idIn(result.output);
 }
 
 before(async () => {
@@ -441,6 +489,246 @@ describe(
           readFileSync(join(dataDir, "server.json"), "utf8"),
           record
         );
+      });
+    });
+
+    describe("reviews of pstack descendants", () => {
+      it("1. delivers the answer to an ended child that timed out, naming the agent", async () => {
+        const child = newAgent("Draft the plan");
+        const ask = await askTimedOut(child.sessionId, "Child timed out?");
+        await writeTimedOutAsk(child, ask);
+        const { fake, client } = startWatch(parentWith([child, "completed"]));
+        await fake.startSession();
+        await waitFor("the poll to find it", () =>
+          trackedPending(fake, ask.id)
+        );
+
+        await decide(ask.id, "go ahead child");
+        await waitFor("the notice", () => fake.messages.length > 0);
+        await afterPolls(client, 3);
+
+        assert.equal(fake.messages.length, 1);
+        const [{ message, options }] = fake.messages;
+        assert.deepEqual(options, { triggerTurn: true });
+        const { content } = message;
+        assert.ok(content.includes(ask.id));
+        assert.ok(content.includes(child.id));
+        assert.ok(content.includes("Draft the plan"));
+        assert.match(
+          content,
+          /asked Pinrail and ended before the answer arrived/
+        );
+        assert.match(content, /go ahead child/);
+        assert.match(content, new RegExp(`send_message\` to \`${child.id}\``));
+      });
+
+      it("2. stays silent when the child's transcript shows it got the answer", async () => {
+        const child = newAgent("Ask and wait");
+        const parent = parentWith([child, "running"]);
+        const { fake, client } = startWatch(parent);
+        await fake.startSession();
+        const command = 'pinrail ask "Child blocking?" --yes-no';
+        const running = runShell(command, server.env(child.sessionId));
+        await waitFor(
+          "the poll to find it",
+          () => watchRecords(fake).length > 0
+        );
+        const { id } = watchRecords(fake)[0].data as { id: string };
+
+        await decide(id, "child got it");
+        const result = await running;
+        assert.equal(result.exitCode, 0, result.output);
+        writeTranscript(child, [
+          bashCall("call-1", command),
+          bashResult("call-1", result.output, false),
+        ]);
+        parent.entries.push(agentEntry(child, "completed"));
+        await afterPolls(client, 4);
+
+        assert.equal(fake.messages.length, 0);
+      });
+
+      it("3. holds while the child is running, then delivers once it has ended", async () => {
+        const child = newAgent("Still working");
+        const ask = await askTimedOut(child.sessionId, "Child running?");
+        await writeTimedOutAsk(child, ask);
+        const parent = parentWith([child, "running"]);
+        const { fake, client } = startWatch(parent);
+        await fake.startSession();
+        await waitFor("the poll to find it", () =>
+          trackedPending(fake, ask.id)
+        );
+
+        await decide(ask.id, "while it ran");
+        await afterPolls(client, 4);
+        assert.equal(fake.messages.length, 0);
+
+        parent.entries.push(agentEntry(child, "completed"));
+        await waitFor("the notice", () => fake.messages.length > 0);
+        await afterPolls(client, 3);
+
+        assert.equal(fake.messages.length, 1);
+        assert.match(fake.messages[0].message.content, /while it ran/);
+        assert.ok(fake.messages[0].message.content.includes(child.id));
+      });
+
+      it("4. delivers the answer to an ended grandchild found through the child's transcript", async () => {
+        const child = newAgent("Lead");
+        const grandchild = newAgent("Probe");
+        const ask = await askTimedOut(grandchild.sessionId, "Grandchild?");
+        writeTranscript(child, [agentEntry(grandchild, "completed")]);
+        await writeTimedOutAsk(grandchild, ask);
+        const { fake, client } = startWatch(parentWith([child, "completed"]));
+        await fake.startSession();
+        await waitFor("the poll to find it", () =>
+          trackedPending(fake, ask.id)
+        );
+
+        await decide(ask.id, "for the grandchild");
+        await waitFor("the notice", () => fake.messages.length > 0);
+        await afterPolls(client, 3);
+
+        assert.equal(fake.messages.length, 1);
+        const { content } = fake.messages[0].message;
+        assert.ok(content.includes(grandchild.id));
+        assert.ok(content.includes("Probe"));
+        assert.match(content, /for the grandchild/);
+        assert.match(content, new RegExp(`started by agent \`${child.id}\``));
+        assert.deepEqual(fake.messages[0].options, { triggerTurn: true });
+      });
+
+      it("4b. treats a grandchild as ended when the child that started it has ended", async () => {
+        const child = newAgent("Lead");
+        const grandchild = newAgent("Orphaned probe");
+        const ask = await askTimedOut(grandchild.sessionId, "Orphan?");
+        writeTranscript(child, [agentEntry(grandchild, "running")]);
+        await writeTimedOutAsk(grandchild, ask);
+        const { fake, client } = startWatch(parentWith([child, "stopped"]));
+        await fake.startSession();
+        await waitFor("the poll to find it", () =>
+          trackedPending(fake, ask.id)
+        );
+
+        await decide(ask.id, "after the lead stopped");
+        await waitFor("the notice", () => fake.messages.length > 0);
+        await afterPolls(client, 3);
+
+        assert.equal(fake.messages.length, 1);
+      });
+
+      it("5. ignores the review of an unrelated session even with agents present", async () => {
+        const child = newAgent("Bystander");
+        const own = await askTimedOut(child.sessionId, "Child own?");
+        await writeTimedOutAsk(child, own);
+        const { fake, client } = startWatch(parentWith([child, "completed"]));
+        await fake.startSession();
+        const otherId = await askWithoutTool(
+          uniqueId("someone-else"),
+          "Not mine?"
+        );
+        await afterPolls(client, 2);
+        assert.equal(trackedPending(fake, otherId), false);
+
+        await decide(otherId, "for someone else");
+        await afterPolls(client, 3);
+
+        assert.equal(fake.messages.length, 0);
+        assert.equal(trackedPending(fake, otherId), false);
+      });
+
+      it("6. does not treat a descendant's review as foreign after the session waited on it", async () => {
+        const child = newAgent("Waited on by the parent");
+        const ask = await askTimedOut(child.sessionId, "Parent waits?");
+        await writeTimedOutAsk(child, ask);
+        const { fake, client } = startWatch(parentWith([child, "completed"]));
+        await fake.startSession();
+        fake.idle = false;
+        const wait = await agentBash(
+          fake,
+          "call-6",
+          `pinrail wait ${ask.id} --timeout 1`
+        );
+        assert.equal(wait.exitCode, 4, wait.output);
+        fake.idle = true;
+
+        await decide(ask.id, "parent waited");
+        await waitFor("the notice", () => fake.messages.length > 0);
+        await afterPolls(client, 3);
+
+        assert.equal(fake.messages.length, 1);
+        assert.ok(fake.messages[0].message.content.includes(child.id));
+      });
+
+      it("7. stays silent when the session's own wait printed the descendant's answer", async () => {
+        const child = newAgent("Read by the parent");
+        const ask = await askTimedOut(child.sessionId, "Parent reads?");
+        await writeTimedOutAsk(child, ask);
+        const { fake, client } = startWatch(parentWith([child, "completed"]));
+        await fake.startSession();
+        await waitFor("the poll to find it", () =>
+          trackedPending(fake, ask.id)
+        );
+
+        const waiting = runShell(
+          `pinrail wait ${ask.id}`,
+          server.env(fake.session.id)
+        );
+        await fake.toolStarts("call-7", `pinrail wait ${ask.id}`);
+        await decide(ask.id, "read by the parent");
+        const result = await waiting;
+        assert.equal(result.exitCode, 0, result.output);
+        await fake.toolEnds("call-7", result.output, false);
+        await afterPolls(client, 4);
+
+        assert.equal(fake.messages.length, 0);
+      });
+
+      it("8. redelivers a descendant's answer after a restart, then never again", async () => {
+        const child = newAgent("Across restart");
+        const ask = await askTimedOut(child.sessionId, "Child across restart?");
+        await writeTimedOutAsk(child, ask);
+        const first = startWatch(parentWith([child, "completed"]));
+        await first.fake.startSession();
+        await waitFor("the poll to find it", () =>
+          trackedPending(first.fake, ask.id)
+        );
+        await first.fake.shutdownSession();
+
+        await decide(ask.id, "decided while away");
+
+        const second = startWatch(first.session);
+        await second.fake.startSession();
+        await waitFor("the notice", () => second.fake.messages.length > 0);
+        await afterPolls(second.client, 3);
+        assert.equal(second.fake.messages.length, 1);
+        assert.ok(second.fake.messages[0].message.content.includes(child.id));
+        await second.fake.shutdownSession();
+
+        const third = startWatch(first.session);
+        await third.fake.startSession();
+        await afterPolls(third.client, 3);
+        assert.equal(third.fake.messages.length, 0);
+      });
+
+      it("9. tells the parent to stop and not ask again after the person discards a child's question", async () => {
+        const child = newAgent("Discarded child");
+        const ask = await askTimedOut(child.sessionId, "Child discarded?");
+        await writeTimedOutAsk(child, ask);
+        const { fake, client } = startWatch(parentWith([child, "failed"]));
+        await fake.startSession();
+        await waitFor("the poll to find it", () =>
+          trackedPending(fake, ask.id)
+        );
+
+        await person(`pinrail discard ${ask.id} --reason "wrong question"`);
+        await waitFor("the notice", () => fake.messages.length > 0);
+        await afterPolls(client, 3);
+
+        assert.equal(fake.messages.length, 1);
+        const { content } = fake.messages[0].message;
+        assert.match(content, /wrong question/);
+        assert.match(content, /do not ask again/);
+        assert.ok(content.includes(child.id));
       });
     });
   }
