@@ -33,11 +33,11 @@ export class Digest {
   }
 
   private worthParsing(line: string): boolean {
-    return (
-      line.includes("pstack-agents") ||
-      line.includes("pinrail") ||
-      [...this.calls.keys()].some((id) => line.includes(id))
-    );
+    if (line.includes("pstack-agents") || line.includes("pinrail")) return true;
+    for (const id of this.calls.keys()) {
+      if (line.includes(id)) return true;
+    }
+    return false;
   }
 
   private entry(entry: unknown): void {
