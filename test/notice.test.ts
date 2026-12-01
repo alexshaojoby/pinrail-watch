@@ -49,4 +49,48 @@ describe("noticeText", () => {
     assert.ok(text.includes(discarded.text));
     assert.equal(text.match(/^Pinrail answered/gm)?.length, 1);
   });
+
+  it("names the agent that asked, says it ended, and how to hand the answer back", () => {
+    const text = noticeText([
+      { ...decided, agent: { id: "a1b2", description: "Draft the plan" } },
+    ]);
+    assert.ok(text.includes(decided.text));
+    assert.match(
+      text,
+      /Agent `a1b2` \(Draft the plan\) asked Pinrail and ended before the answer arrived\./
+    );
+    assert.match(text, /Do what the person decided/);
+    assert.match(
+      text,
+      /`send_message` to `a1b2` hands the answer back and resumes the agent with its earlier context\./
+    );
+  });
+
+  it("sends the answer for a nested agent through the agent that started it", () => {
+    const text = noticeText([
+      {
+        ...discarded,
+        agent: {
+          id: "g9",
+          description: "Probe",
+          via: { id: "a1b2", description: "Draft the plan" },
+        },
+      },
+    ]);
+    assert.match(text, /Agent `g9` \(Probe\) asked Pinrail and ended/);
+    assert.match(text, /started by agent `a1b2` \(Draft the plan\)/);
+    assert.match(text, /`send_message` to `a1b2`, the agent that started `g9`/);
+    assert.match(text, /pass the answer on to `g9`/);
+    assert.match(text, /do not ask again/);
+  });
+
+  it("gives the hand-back line only to the agent's own section", () => {
+    const text = noticeText([
+      decided,
+      { ...discarded, agent: { id: "a1b2", description: "Draft the plan" } },
+    ]);
+    const [own, agentSection] = text.split("\n\n---\n\n").slice(1);
+    assert.doesNotMatch(own, /send_message/);
+    assert.match(agentSection, /send_message/);
+  });
 });
