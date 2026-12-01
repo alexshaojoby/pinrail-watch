@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { chmodSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, afterEach, before, describe, it } from "node:test";
 import { REVIEW_ID } from "../src/evidence.ts";
@@ -14,6 +12,7 @@ import {
   countingClient,
   waitFor,
 } from "./support/fakePi.ts";
+import { tempDir } from "./support/tempDir.ts";
 import {
   PinrailServer,
   appInstalled,
@@ -375,7 +374,7 @@ describe(
 
     describe("9. server down", () => {
       function spyBin(): { bin: string; calls: () => string[] } {
-        const dir = mkdtempSync(join(tmpdir(), "pinrail-watch-spy-"));
+        const dir = tempDir("pinrail-watch-spy-");
         const bin = join(dir, "pinrail");
         const log = join(dir, "calls.log");
         writeFileSync(
@@ -391,7 +390,7 @@ describe(
       }
 
       it("a closed port: no throw, no notice, no notify, always --url, no server started", async () => {
-        const dataDir = mkdtempSync(join(tmpdir(), "pinrail-watch-closed-"));
+        const dataDir = tempDir("pinrail-watch-closed-");
         const url = `http://127.0.0.1:${await freePort()}`;
         const spy = spyBin();
         const client = countingClient(
@@ -416,7 +415,7 @@ describe(
       });
 
       it("a server.json with a dead pid: the CLI is never run", async () => {
-        const dataDir = mkdtempSync(join(tmpdir(), "pinrail-watch-dead-"));
+        const dataDir = tempDir("pinrail-watch-dead-");
         const record = JSON.stringify({
           url: `http://127.0.0.1:${await freePort()}`,
           port: 1,

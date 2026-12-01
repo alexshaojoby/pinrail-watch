@@ -1,23 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import {
-  chmodSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { cliClient, serverUrl } from "../src/pinrail.ts";
+import { tempDir } from "./support/tempDir.ts";
 
 const A = "r_01M8QDYE8FFD8QPGR000000001";
 const URL = "http://127.0.0.1:59999";
-
-function tempDir(): string {
-  return mkdtempSync(join(tmpdir(), "pinrail-watch-unit-"));
-}
 
 function exitedPid(): number {
   const child = spawnSync(process.execPath, ["-e", ""]);
