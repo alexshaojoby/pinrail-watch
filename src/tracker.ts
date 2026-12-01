@@ -1,9 +1,19 @@
 export type Terminal = "decided" | "discarded" | "withdrawn" | "expired";
 
+export interface AgentRef {
+  id: string;
+  description: string;
+}
+
+export interface Asker extends AgentRef {
+  via?: AgentRef;
+}
+
 export interface Outcome {
   id: string;
   status: Terminal;
   text: string;
+  agent?: Asker;
 }
 
 export type WatchRecord = { id: string; phase: "pending" | "done" };
