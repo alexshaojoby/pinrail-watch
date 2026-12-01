@@ -4,9 +4,11 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { mentionsPinrail, readEvidence } from "./evidence.ts";
 import { NOTICE_TYPE, noticeText } from "./notice.ts";
+import { Lineage } from "./lineage.ts";
 import { commandOf, resultText } from "./payload.ts";
-import type { PinrailClient } from "./pinrail.ts";
+import type { PinrailClient, Resolution } from "./pinrail.ts";
 import { Tracker, type WatchRecord } from "./tracker.ts";
+import { TranscriptReader } from "./transcript.ts";
 
 const ENTRY_TYPE = "pinrail-watch";
 const DEFAULT_POLL_MS = 3000;
@@ -20,6 +22,7 @@ interface Session {
   ctx: ExtensionContext;
   id: string;
   tracker: Tracker;
+  lineage: Lineage;
   inFlight: Map<string, string>;
   timer: NodeJS.Timeout | undefined;
   polling: boolean;
@@ -30,6 +33,17 @@ function isWatchRecord(value: unknown): value is WatchRecord {
   if (typeof value !== "object" || value === null) return false;
   const { id, phase } = value as Record<string, unknown>;
   return typeof id === "string" && (phase === "pending" || phase === "done");
+}
+
+function isForeign(current: Session, session: string | null): boolean {
+  return session !== null && session !== current.id;
+}
+
+function belongsTo(current: Session, session: string | null): boolean {
+  return (
+    session === current.id ||
+    (session !== null && current.lineage.find(session) !== undefined)
+  );
 }
 
 function storedRecords(ctx: ExtensionContext): WatchRecord[] {
@@ -85,21 +99,42 @@ export function createWatch(pi: ExtensionAPI, options: WatchOptions): void {
     persist(current, current.tracker.deliver(ids));
   }
 
+  async function settle(
+    current: Session,
+    { id, session, status, text }: Resolution
+  ): Promise<void> {
+    if (session === null || session === current.id) {
+      if (status !== "pending") current.tracker.resolve({ id, status, text });
+      return;
+    }
+    await current.lineage.load();
+    const agent = current.lineage.find(session);
+    if (!agent) {
+      persist(current, [current.tracker.see(id)]);
+      return;
+    }
+    if (status === "pending") return;
+    if (await current.lineage.sawOutcome(agent, id)) {
+      persist(current, [current.tracker.see(id)]);
+      return;
+    }
+    if (agent.live) return;
+    const { description, via } = agent;
+    current.tracker.resolve({
+      id,
+      status,
+      text,
+      agent: { id: agent.id, description, via },
+    });
+  }
+
   async function resolveMissing(current: Session, listed: Set<string>) {
     for (const id of current.tracker.pendingIds()) {
       if (listed.has(id)) continue;
       const resolution = await client.show(id);
       if (current.closed) return;
-      if (!resolution) continue;
-      if (resolution.session !== null && resolution.session !== current.id) {
-        persist(current, [current.tracker.see(id)]);
-      } else if (resolution.status !== "pending") {
-        current.tracker.resolve({
-          id,
-          status: resolution.status,
-          text: resolution.text,
-        });
-      }
+      if (resolution) await settle(current, resolution);
+      if (current.closed) return;
     }
   }
 
@@ -109,10 +144,14 @@ export function createWatch(pi: ExtensionAPI, options: WatchOptions): void {
     try {
       const pending = await client.pending();
       if (pending && !current.closed) {
+        current.lineage.expire();
+        if (pending.some(({ session }) => isForeign(current, session))) {
+          await current.lineage.load();
+        }
         persist(
           current,
           pending
-            .filter((review) => review.session === current.id)
+            .filter(({ session }) => belongsTo(current, session))
             .map((review) => current.tracker.track(review.id))
         );
         await resolveMissing(current, new Set(pending.map((r) => r.id)));
@@ -153,6 +192,10 @@ export function createWatch(pi: ExtensionAPI, options: WatchOptions): void {
       ctx,
       id: ctx.sessionManager.getSessionId(),
       tracker,
+      lineage: new Lineage(
+        () => ctx.sessionManager.getEntries(),
+        new TranscriptReader()
+      ),
       inFlight: new Map(),
       timer: undefined,
       polling: false,

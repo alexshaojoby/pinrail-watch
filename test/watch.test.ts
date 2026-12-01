@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import type {
   PendingReview,
@@ -6,7 +7,20 @@ import type {
   Resolution,
 } from "../src/pinrail.ts";
 import { createWatch } from "../src/watch.ts";
-import { FakePi, FakeSession, waitFor } from "./support/fakePi.ts";
+import {
+  type FakeEntry,
+  FakePi,
+  FakeSession,
+  waitFor,
+} from "./support/fakePi.ts";
+import { tempDir } from "./support/tempDir.ts";
+import {
+  type TestAgent,
+  agentEntry,
+  bashCall,
+  bashResult,
+  writeTranscript,
+} from "./support/transcripts.ts";
 
 const A = "r_01M8QDYE8FFD8QPGR000000001";
 const B = "r_01M8QDYE8FFD8QPGR000000002";
@@ -242,5 +256,137 @@ describe("createWatch", () => {
     await fake.startSession();
     await polls(client, 3);
     assert.equal(fake.messages.length, 0);
+  });
+
+  describe("reviews of pstack agents", () => {
+    const CHILD: TestAgent = {
+      id: "a1b2",
+      description: "Draft the plan",
+      sessionId: "child-session",
+      sessionDir: join(tempDir("pinrail-watch-unit-agents-"), "agents"),
+    };
+
+    const timedOutAsk = [
+      bashCall("c1", "pinrail ask Q --timeout 1"),
+      bashResult(
+        "c1",
+        `pinrail: review ${A} submitted for no work item; waiting for the answers\npinrail: timed out after 1s, review ${A} is still pending.`,
+        true
+      ),
+    ];
+
+    const blockingAsk = [
+      bashCall("c1", "pinrail ask Q"),
+      bashResult(
+        "c1",
+        `pinrail: review ${A} submitted for no work item; waiting for the answers\nyes\n`,
+        false
+      ),
+    ];
+
+    function sessionWith(...records: FakeEntry[]): FakeSession {
+      const session = new FakeSession(SESSION);
+      session.entries.push(...records);
+      return session;
+    }
+
+    it("delivers an outcome the ended agent never saw, naming the agent", async () => {
+      writeTranscript(CHILD, timedOutAsk);
+      const client = new FakeClient();
+      client.add(A, "pending", CHILD.sessionId);
+      const fake = start(client, sessionWith(agentEntry(CHILD, "completed")));
+      await fake.startSession();
+      await waitFor("A tracked", () =>
+        fake.session.entries.some(
+          (entry) => entry.customType === "pinrail-watch"
+        )
+      );
+      client.add(A, "decided", CHILD.sessionId);
+      await waitFor("the notice", () => fake.messages.length > 0);
+      await polls(client, 3);
+      assert.equal(fake.messages.length, 1);
+      const { content } = fake.messages[0].message;
+      assert.match(content, /Agent `a1b2` \(Draft the plan\)/);
+      assert.match(content, /`send_message` to `a1b2`/);
+      assert.deepEqual(fake.messages[0].options, { triggerTurn: true });
+    });
+
+    it("stays silent when the agent's transcript shows it saw the outcome", async () => {
+      writeTranscript(CHILD, blockingAsk);
+      const client = new FakeClient();
+      client.add(A, "pending", CHILD.sessionId);
+      const fake = start(client, sessionWith(agentEntry(CHILD, "completed")));
+      await fake.startSession();
+      await waitFor("A tracked", () => fake.session.entries.length > 1);
+      client.add(A, "decided", CHILD.sessionId);
+      await polls(client, 4);
+      assert.equal(fake.messages.length, 0);
+    });
+
+    it("holds while the agent is running and delivers once it has ended", async () => {
+      writeTranscript(CHILD, timedOutAsk);
+      const client = new FakeClient();
+      client.add(A, "pending", CHILD.sessionId);
+      const session = sessionWith(agentEntry(CHILD, "running"));
+      const fake = start(client, session);
+      await fake.startSession();
+      await waitFor("A tracked", () => session.entries.length > 1);
+      client.add(A, "decided", CHILD.sessionId);
+      await polls(client, 4);
+      assert.equal(fake.messages.length, 0);
+      session.entries.push(agentEntry(CHILD, "completed"));
+      await waitFor("the notice", () => fake.messages.length > 0);
+      await polls(client, 3);
+      assert.equal(fake.messages.length, 1);
+    });
+
+    it("does not treat a review it tracked from its own bash call as foreign", async () => {
+      writeTranscript(CHILD, []);
+      const client = new FakeClient();
+      client.add(A, "decided", CHILD.sessionId);
+      const fake = start(client, sessionWith(agentEntry(CHILD, "completed")));
+      await fake.startSession();
+      await fake.toolStarts("c1", `pinrail wait ${A} --timeout 1`);
+      await fake.toolEnds(
+        "c1",
+        `pinrail: timed out after 1s, review ${A} is still pending.`,
+        true
+      );
+      await waitFor("the notice", () => fake.messages.length > 0);
+      assert.match(fake.messages[0].message.content, /Agent `a1b2`/);
+    });
+
+    it("stays silent when its own bash call printed the agent's outcome", async () => {
+      writeTranscript(CHILD, []);
+      const client = new FakeClient();
+      client.add(A, "decided", CHILD.sessionId);
+      const fake = start(client, sessionWith(agentEntry(CHILD, "completed")));
+      await fake.startSession();
+      await fake.toolStarts("c1", `pinrail wait ${A}`);
+      await fake.toolEnds(
+        "c1",
+        `${A} · decided · Q\n\noutcome: 1 answered`,
+        false
+      );
+      await polls(client, 4);
+      assert.equal(fake.messages.length, 0);
+    });
+
+    it("ignores a review of a session that is not one of its agents'", async () => {
+      writeTranscript(CHILD, timedOutAsk);
+      const client = new FakeClient();
+      client.add(A, "pending", "someone-else");
+      const fake = start(client, sessionWith(agentEntry(CHILD, "completed")));
+      await fake.startSession();
+      client.add(A, "decided", "someone-else");
+      await polls(client, 4);
+      assert.equal(fake.messages.length, 0);
+      assert.deepEqual(
+        fake.session.entries.filter(
+          (entry) => entry.customType !== "pstack-agents"
+        ),
+        []
+      );
+    });
   });
 });

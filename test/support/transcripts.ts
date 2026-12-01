@@ -10,7 +10,7 @@ export interface TestAgent {
 
 export function agentEntry(agent: TestAgent, status: string) {
   return {
-    type: "custom",
+    type: "custom" as const,
     customType: "pstack-agents",
     data: { agent: { subagentType: "pstack:poteto-agent", ...agent }, status },
   };
