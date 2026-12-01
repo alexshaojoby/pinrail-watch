@@ -55,6 +55,36 @@ describe("readEvidence", () => {
     });
   });
 
+  it("does not mark a backgrounded blocking ask as seen", () => {
+    const output = submittedBlocking(A);
+    for (const command of [
+      "pinrail ask Q --yes-no &",
+      "pinrail ask Q --yes-no > out.txt 2>&1 & echo started",
+      "nohup pinrail ask Q --yes-no",
+      "setsid pinrail ask Q",
+      "pinrail ask Q & disown",
+    ]) {
+      assert.deepEqual(readEvidence(command, output, false), {
+        submitted: [A],
+        seen: [],
+      });
+    }
+  });
+
+  it("still marks a blocking ask with redirections or && as seen", () => {
+    const output = submittedBlocking(A) + "yes\n";
+    for (const command of [
+      "pinrail ask Q --yes-no 2>&1",
+      "pinrail ask Q --yes-no &> out.txt; cat out.txt",
+      "cd /repo && pinrail ask Q --yes-no && echo ok",
+    ]) {
+      assert.deepEqual(readEvidence(command, output, false), {
+        submitted: [A],
+        seen: [A],
+      });
+    }
+  });
+
   it("does not mark a submit without --wait as seen", () => {
     const output = submittedWithoutWaiting(A);
     assert.deepEqual(

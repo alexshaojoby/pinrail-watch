@@ -16,6 +16,8 @@ const CLOSING_COMMAND = new RegExp(
 );
 const DECLINED = /declined to answer/;
 const BLOCKING_SUFFIX = /;\s*waiting for/;
+const BACKGROUNDED =
+  /(?:^|[^&>|])&(?![&>])|(?<![\w-])(?:nohup|setsid|disown)(?![\w-])/;
 
 export interface Evidence {
   submitted: string[];
@@ -39,6 +41,7 @@ export function readEvidence(
   const stillPending = firstGroups(STILL_PENDING, output);
   const withdrawn = firstGroups(WAS_WITHDRAWN, output);
   const answerReachedAgent = !isError || DECLINED.test(output);
+  const waitedInForeground = !BACKGROUNDED.test(command);
 
   const submitted = [
     ...submittedLines.map((match) => match[1]),
@@ -48,7 +51,7 @@ export function readEvidence(
   const seen = [
     ...firstGroups(TERMINAL_HEADING, output),
     ...submittedLines
-      .filter((match) => BLOCKING_SUFFIX.test(match[2]))
+      .filter((match) => waitedInForeground && BLOCKING_SUFFIX.test(match[2]))
       .map((match) => match[1])
       .filter(
         (id) =>
