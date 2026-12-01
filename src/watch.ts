@@ -4,6 +4,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { mentionsPinrail, readEvidence } from "./evidence.ts";
 import { NOTICE_TYPE, noticeText } from "./notice.ts";
+import { commandOf, resultText } from "./payload.ts";
 import type { PinrailClient } from "./pinrail.ts";
 import { Tracker, type WatchRecord } from "./tracker.ts";
 
@@ -41,25 +42,6 @@ function storedRecords(ctx: ExtensionContext): WatchRecord[] {
         ? [entry.data]
         : []
     );
-}
-
-function resultText(result: unknown): string {
-  if (typeof result !== "object" || result === null) return "";
-  const { content } = result as { content?: unknown };
-  if (!Array.isArray(content)) return "";
-  return content
-    .flatMap((part: unknown) => {
-      if (typeof part !== "object" || part === null) return [];
-      const { type, text } = part as { type?: unknown; text?: unknown };
-      return type === "text" && typeof text === "string" ? [text] : [];
-    })
-    .join("\n");
-}
-
-function commandOf(args: unknown): string | undefined {
-  if (typeof args !== "object" || args === null) return undefined;
-  const { command } = args as { command?: unknown };
-  return typeof command === "string" ? command : undefined;
 }
 
 export function createWatch(pi: ExtensionAPI, options: WatchOptions): void {

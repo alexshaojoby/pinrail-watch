@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { isRecord } from "./payload.ts";
 import type { Terminal } from "./tracker.ts";
 
 const run = promisify(execFile);
@@ -29,10 +30,6 @@ export interface Resolution {
 export interface PinrailClient {
   pending(): Promise<PendingReview[] | undefined>;
   show(id: string): Promise<Resolution | undefined>;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isAlive(pid: number): boolean {
