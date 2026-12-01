@@ -42,7 +42,7 @@ function isForeign(current: Session, session: string | null): boolean {
 function belongsTo(current: Session, session: string | null): boolean {
   return (
     session === current.id ||
-    (session !== null && current.lineage.find(session) !== undefined)
+    (session !== null && current.lineage.owns(session))
   );
 }
 
@@ -107,25 +107,17 @@ export function createWatch(pi: ExtensionAPI, options: WatchOptions): void {
       if (status !== "pending") current.tracker.resolve({ id, status, text });
       return;
     }
-    await current.lineage.load();
-    const agent = current.lineage.find(session);
-    if (!agent) {
+    const verdict = await current.lineage.judge(session, id);
+    if (verdict.kind === "foreign") {
       persist(current, [current.tracker.see(id)]);
       return;
     }
     if (status === "pending") return;
-    if (await current.lineage.sawOutcome(agent, id)) {
+    if (verdict.kind === "seen") {
       persist(current, [current.tracker.see(id)]);
-      return;
+    } else if (verdict.kind === "unseen") {
+      current.tracker.resolve({ id, status, text, agent: verdict.agent });
     }
-    if (agent.live) return;
-    const { description, via } = agent;
-    current.tracker.resolve({
-      id,
-      status,
-      text,
-      agent: { id: agent.id, description, via },
-    });
   }
 
   async function resolveMissing(current: Session, listed: Set<string>) {

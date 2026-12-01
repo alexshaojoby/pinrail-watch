@@ -29,53 +29,80 @@ function lineage(entries: unknown[]): Lineage {
   return new Lineage(() => entries, new TranscriptReader());
 }
 
+const via = (agent: TestAgent) => ({
+  id: agent.id,
+  description: agent.description,
+});
+
 describe("Lineage", () => {
-  it("knows the agents the session started, by their session id", async () => {
+  it("owns the sessions of the agents the session started and no others", async () => {
     const child = agent("child");
     const known = lineage([agentEntry(child, "running")]);
     await known.load();
-    assert.deepEqual(known.find(child.sessionId), {
-      id: child.id,
-      description: child.description,
-      sessionId: child.sessionId,
-      sessionDir: child.sessionDir,
-      live: true,
-      via: undefined,
-    });
-    assert.equal(known.find("someone-else"), undefined);
+    assert.equal(known.owns(child.sessionId), true);
+    assert.equal(known.owns("someone-else"), false);
   });
 
-  it("follows the agents a child started through its transcript, to any depth", async () => {
+  it("calls a review of any other session foreign", async () => {
+    const known = lineage([agentEntry(agent("child-foreign"), "completed")]);
+    assert.deepEqual(await known.judge("someone-else", A), {
+      kind: "foreign",
+    });
+  });
+
+  it("hands over the review of an ended agent that did not see the outcome", async () => {
+    const child = agent("child-unseen");
+    writeTranscript(child, [
+      bashCall("c1", 'pinrail ask "Q?" --yes-no --timeout 1'),
+      bashResult("c1", `pinrail: review ${A} is still pending.`, true),
+    ]);
+    const known = lineage([agentEntry(child, "completed")]);
+    assert.deepEqual(await known.judge(child.sessionId, A), {
+      kind: "unseen",
+      agent: { id: child.id, description: child.description, via: undefined },
+    });
+  });
+
+  it("finds agents a child started through its transcript, to any depth, and names the agent of this session that started them", async () => {
     const child = agent("child-deep");
     const grandchild = agent("grandchild-deep");
     const great = agent("great-deep");
     writeTranscript(child, [agentEntry(grandchild, "completed")]);
     writeTranscript(grandchild, [agentEntry(great, "completed")]);
     const known = lineage([agentEntry(child, "completed")]);
-    await known.load();
-    assert.equal(known.find(grandchild.sessionId)?.id, grandchild.id);
-    assert.deepEqual(known.find(grandchild.sessionId)?.via, {
-      id: child.id,
-      description: child.description,
+    assert.deepEqual(await known.judge(grandchild.sessionId, A), {
+      kind: "unseen",
+      agent: {
+        id: grandchild.id,
+        description: grandchild.description,
+        via: via(child),
+      },
     });
-    assert.deepEqual(known.find(great.sessionId)?.via, {
-      id: child.id,
-      description: child.description,
+    assert.deepEqual(await known.judge(great.sessionId, A), {
+      kind: "unseen",
+      agent: {
+        id: great.id,
+        description: great.description,
+        via: via(child),
+      },
     });
   });
 
-  it("calls an agent live only while it and every agent above it is running", async () => {
+  it("holds an agent's review while it and every agent above it is running", async () => {
     const child = agent("child-live");
     const grandchild = agent("grandchild-live");
     writeTranscript(child, [agentEntry(grandchild, "running")]);
 
     const bothRunning = lineage([agentEntry(child, "running")]);
-    await bothRunning.load();
-    assert.equal(bothRunning.find(grandchild.sessionId)?.live, true);
+    assert.deepEqual(await bothRunning.judge(grandchild.sessionId, A), {
+      kind: "live",
+    });
 
     const parentEnded = lineage([agentEntry(child, "completed")]);
-    await parentEnded.load();
-    assert.equal(parentEnded.find(grandchild.sessionId)?.live, false);
+    assert.equal(
+      (await parentEnded.judge(grandchild.sessionId, A)).kind,
+      "unseen"
+    );
   });
 
   it("uses the latest record of an agent", async () => {
@@ -84,8 +111,7 @@ describe("Lineage", () => {
       agentEntry(child, "running"),
       agentEntry(child, "stopped"),
     ]);
-    await known.load();
-    assert.equal(known.find(child.sessionId)?.live, false);
+    assert.equal((await known.judge(child.sessionId, A)).kind, "unseen");
   });
 
   it("stops at agents that start each other in a loop", async () => {
@@ -95,36 +121,32 @@ describe("Lineage", () => {
     writeTranscript(second, [agentEntry(first, "completed")]);
     const known = lineage([agentEntry(first, "completed")]);
     await known.load();
-    assert.equal(known.find(second.sessionId)?.id, second.id);
+    assert.equal(known.owns(second.sessionId), true);
   });
 
-  it("keeps one snapshot until it expires", async () => {
+  it("keeps one snapshot of the agents until it expires", async () => {
     const child = agent("child-snapshot");
     const entries: unknown[] = [agentEntry(child, "running")];
     const known = new Lineage(() => entries, new TranscriptReader());
-    await known.load();
+    assert.equal((await known.judge(child.sessionId, A)).kind, "live");
     entries.push(agentEntry(child, "completed"));
-    await known.load();
-    assert.equal(known.find(child.sessionId)?.live, true);
+    assert.equal((await known.judge(child.sessionId, A)).kind, "live");
     known.expire();
-    await known.load();
-    assert.equal(known.find(child.sessionId)?.live, false);
+    assert.equal((await known.judge(child.sessionId, A)).kind, "unseen");
   });
 
-  it("reports whether an agent's transcript shows it saw a review's outcome", async () => {
+  it("calls the outcome seen once the agent's transcript shows it, running or not", async () => {
     const child = agent("child-saw");
     const path = writeTranscript(child, [
       bashCall("c1", 'pinrail ask "Q?" --yes-no --timeout 1'),
       bashResult("c1", `pinrail: review ${A} is still pending.`, true),
     ]);
-    const known = lineage([agentEntry(child, "completed")]);
-    await known.load();
-    const descendant = known.find(child.sessionId)!;
-    assert.equal(await known.sawOutcome(descendant, A), false);
+    const known = lineage([agentEntry(child, "running")]);
+    assert.equal((await known.judge(child.sessionId, A)).kind, "live");
     appendTranscript(path, [
       bashCall("c2", `pinrail wait ${A}`),
       bashResult("c2", `${A} · decided · Q?`, false),
     ]);
-    assert.equal(await known.sawOutcome(descendant, A), true);
+    assert.deepEqual(await known.judge(child.sessionId, A), { kind: "seen" });
   });
 });

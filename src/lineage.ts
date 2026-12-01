@@ -13,6 +13,9 @@ interface Generation {
   parent?: Descendant;
 }
 
+export type Verdict =
+  { kind: "foreign" | "seen" | "live" } | { kind: "unseen"; agent: Asker };
+
 function describe(record: AgentRecord, parent?: Descendant): Descendant {
   const { id, description, sessionId, sessionDir, running } = record;
   return {
@@ -59,12 +62,18 @@ export class Lineage {
     this.loaded = true;
   }
 
-  find(sessionId: string): Descendant | undefined {
-    return this.descendants.get(sessionId);
+  owns(sessionId: string): boolean {
+    return this.descendants.has(sessionId);
   }
 
-  async sawOutcome(descendant: Descendant, reviewId: string): Promise<boolean> {
+  async judge(sessionId: string, reviewId: string): Promise<Verdict> {
+    await this.load();
+    const descendant = this.descendants.get(sessionId);
+    if (!descendant) return { kind: "foreign" };
     const { seen } = await this.reader.read(descendant);
-    return seen.has(reviewId);
+    if (seen.has(reviewId)) return { kind: "seen" };
+    if (descendant.live) return { kind: "live" };
+    const { id, description, via } = descendant;
+    return { kind: "unseen", agent: { id, description, via } };
   }
 }
